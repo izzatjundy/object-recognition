@@ -1,0 +1,25 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Dataset (download separately, see README)
+data/*
+!data/README.md
+
+# Training runs (keep only exported weights under models/)
+runs/
+outputs/
+*.cache
+
+# OS / editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
