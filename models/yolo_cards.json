@@ -1,0 +1,13 @@
+{
+  "conf": 0.5,
+  "iou": 0.7,
+  "imgsz": 640,
+  "selected_on": "valid",
+  "valid": {
+    "accuracy": 1.0,
+    "macro_f1": 1.0,
+    "miss_rate": 0.0,
+    "one_box_rate": 1.0,
+    "mean_boxes": 1.0
+  }
+}
