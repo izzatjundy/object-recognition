@@ -18,6 +18,7 @@ dependencies = [
 
 [project.scripts]
 objrec-check-data = "objrec.data:main"
+objrec-train-yolo = "objrec.yolo.train:main"
 
 [build-system]
 requires = ["hatchling"]

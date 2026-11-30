@@ -41,6 +41,17 @@ Trained artifacts live in `models/`:
 
 _TODO: download links if the weights are too large for the repo._
 
+### Retraining YOLO (optional)
+
+The program runs with the provided weights. To reproduce them:
+
+```bash
+uv run objrec-train-yolo --problem cards
+uv run objrec-train-yolo --problem rps
+```
+
+Training on a GPU is recommended. [`notebooks/train_yolo_kaggle.ipynb`](notebooks/train_yolo_kaggle.ipynb) runs both trainings on Kaggle (GPU T4).
+
 ## Usage
 
 ```bash

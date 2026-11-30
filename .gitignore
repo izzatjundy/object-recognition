@@ -16,6 +16,8 @@ data/*
 runs/
 outputs/
 *.cache
+# Pretrained weights auto-downloaded by Ultralytics into the working dir
+/yolo*.pt
 
 # OS / editor
 .DS_Store
