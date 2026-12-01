@@ -35,9 +35,10 @@ Trained artifacts live in `models/`:
 
 | File | Description |
 |---|---|
-| `yolo_rps.pt`, `yolo_rps.json` | YOLO weights + thresholds for rock-paper-scissors (_TODO_) |
-| `yolo_cards.pt`, `yolo_cards.json` | YOLO weights + thresholds for playing cards (_TODO_) |
-| `rps_classical.joblib` | HOG + SVM classifier for rock-paper-scissors (_TODO_) |
+| `yolo_rps.pt`, `yolo_rps.json` | YOLO11s fine-tuned on rock-paper-scissors + conf/IoU thresholds chosen on valid |
+| `yolo_cards.pt`, `yolo_cards.json` | YOLO11s fine-tuned on playing cards + conf/IoU thresholds chosen on valid |
+| `rps_classical.joblib` | Classical rock-paper-scissors models: skin model, HOG window SVMs, HOG gesture SVMs |
+| `yolo_*_train/` | Training logs, curves and threshold sweeps (for the report) |
 
 _TODO: download links if the weights are too large for the repo._
 
@@ -50,7 +51,19 @@ uv run objrec-train-yolo --problem cards
 uv run objrec-train-yolo --problem rps
 ```
 
-Training on a GPU is recommended. [`notebooks/train_yolo_kaggle.ipynb`](notebooks/train_yolo_kaggle.ipynb) runs both trainings on Kaggle (GPU T4).
+Training on a GPU is recommended. [`notebooks/train_yolo_kaggle.ipynb`](notebooks/train_yolo_kaggle.ipynb) runs both trainings on Kaggle (GPU T4). Thresholds are then chosen on the valid split:
+
+```bash
+uv run objrec-yolo-thresholds --problem cards
+uv run objrec-yolo-thresholds --problem rps
+```
+
+### Retraining the classical rock-paper-scissors models (optional)
+
+```bash
+uv run objrec-train-rps          # ~10 min on CPU; resumes from outputs/rps_cache/ if interrupted
+uv run objrec-train-rps --fresh  # retrain every stage from scratch
+```
 
 ## Usage
 
@@ -67,8 +80,12 @@ src/objrec/
   config.py          paths, class/problem constants
   data.py            dataset loader (train/valid/test, YOLO labels)
   interface.py       shared Recognizer interface + get_recognizer() factory
-  rps/classical.py   Part B: classical rock-paper-scissors
+  rps/features.py    Part B: skin model, HOG window features, box utilities
+  rps/train.py       Part B: training (train split) + fusion weight (valid split)
+  rps/classical.py   Part B: classical rock-paper-scissors recognizer
   cards/classical.py Part C: classical playing cards
+  yolo/train.py      Part D: YOLO fine-tuning
+  yolo/thresholds.py Part D: conf/IoU selection on valid
   yolo/recognizer.py Part D: YOLO inference wrapper
 models/              trained weights, classifiers, templates, thresholds
 data/                dataset (git-ignored)

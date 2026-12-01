@@ -20,6 +20,7 @@ dependencies = [
 objrec-check-data = "objrec.data:main"
 objrec-train-yolo = "objrec.yolo.train:main"
 objrec-yolo-thresholds = "objrec.yolo.thresholds:main"
+objrec-train-rps = "objrec.rps.train:main"
 
 [build-system]
 requires = ["hatchling"]
