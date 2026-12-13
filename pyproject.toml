@@ -23,6 +23,7 @@ objrec-train-yolo = "objrec.yolo.train:main"
 objrec-yolo-thresholds = "objrec.yolo.thresholds:main"
 objrec-train-rps = "objrec.rps.train:main"
 objrec-train-cards = "objrec.cards.train:main"
+objrec-eval = "objrec.eval:main"
 objrec-gui = "objrec.gui:main"
 
 [build-system]
