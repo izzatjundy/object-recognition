@@ -10,6 +10,7 @@ dependencies = [
     "numpy>=2.5.5",
     "opencv-python>=5.1.0.95",
     "pandas>=3.1.1",
+    "pyside6>=6.12.1",
     "pyyaml>=6.0.4",
     "scikit-image>=0.26.0",
     "scikit-learn>=1.9.1",
@@ -21,6 +22,7 @@ objrec-check-data = "objrec.data:main"
 objrec-train-yolo = "objrec.yolo.train:main"
 objrec-yolo-thresholds = "objrec.yolo.thresholds:main"
 objrec-train-rps = "objrec.rps.train:main"
+objrec-gui = "objrec.gui:main"
 
 [build-system]
 requires = ["hatchling"]
