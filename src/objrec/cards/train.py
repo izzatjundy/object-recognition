@@ -19,6 +19,7 @@ from collections import defaultdict
 import cv2
 import joblib
 import numpy as np
+from sklearn.svm import LinearSVC
 
 from objrec.cards import features as F
 from objrec.cards.classical import MODEL_PATH, CardsClassical
@@ -71,8 +72,10 @@ def build_templates() -> dict:
     corner_templates = []
     red_vals: list[float] = []
     black_vals: list[float] = []
+    hog_X: list[np.ndarray] = []
+    hog_y: list[int] = []
 
-    for c in classes:
+    for c_idx, c in enumerate(classes):
         items = by_class[c]
         if not items:
             raise RuntimeError(f"No valid training warps for class {c}!")
@@ -93,6 +96,11 @@ def build_templates() -> dict:
             # Both TL and BR-180 corners carry the identical upright rank+suit!
             aligned_corners.append(F.extract_corner_template(ng_use))
             aligned_corners.append(F.extract_corner_template(np.ascontiguousarray(ng_use[::-1, ::-1])))
+            # Add both 0° and 180° HOG features (train split only) so SVM is 180°-invariant
+            hog_X.append(F.hog_feature(full_use))
+            hog_y.append(c_idx)
+            hog_X.append(F.hog_feature(np.ascontiguousarray(full_use[::-1, ::-1])))
+            hog_y.append(c_idx)
             if F.is_red_label(c):
                 red_vals.append(red)
             else:
@@ -103,12 +111,16 @@ def build_templates() -> dict:
         full_templates.append(full_tpl)
         corner_templates.append(corner_tpl)
 
+    print(f"[train] Fitting LinearSVC on {len(hog_X)} HOG descriptors...")
+    hog_svm = LinearSVC(C=1.0, dual="auto", random_state=42)
+    hog_svm.fit(np.stack(hog_X, axis=0), np.array(hog_y, dtype=np.int32))
+
     # Optimal 1D midpoint threshold between red and black ink redness (from train only)
     red_med = float(np.median(red_vals))
     black_med = float(np.median(black_vals))
     red_thresh = 0.5 * (red_med + black_med)
     print(
-        f"[train] Built 52 templates in {time.perf_counter() - t0:.1f}s | "
+        f"[train] Built 52 templates + HOG LinearSVC in {time.perf_counter() - t0:.1f}s | "
         f"good warps: {detected}/{len(samples)} ({100 * detected / len(samples):.1f}%) | "
         f"red_med={red_med:.3f}, black_med={black_med:.3f}, thresh={red_thresh:.3f}"
     )
@@ -117,11 +129,14 @@ def build_templates() -> dict:
         "classes": classes,
         "full_templates": np.stack(full_templates, axis=0),  # (52, 96, 64)
         "corner_templates": np.stack(corner_templates, axis=0),  # (52, 90, 40)
+        "hog_coef": hog_svm.coef_.astype(np.float32),  # (52, D)
+        "hog_intercept": hog_svm.intercept_.astype(np.float32),  # (52,)
         "is_red": np.array([F.is_red_label(c) for c in classes], dtype=bool),
         "red_thresh": red_thresh,
-        "w_corner": 1.0,
+        "w_corner": 0.7,
         "w_full": 1.0,
-        "w_color": 0.4,
+        "w_hog": 0.5,
+        "w_color": 0.2,
     }
 
 
@@ -140,33 +155,36 @@ def tune_on_valid(model: dict) -> dict:
         out = rec.run(s.load(), with_steps=False)
         if out["label"] is None:
             missed += 1
-            cached.append((cls_to_idx[s.label], None, None, None))
+            cached.append((cls_to_idx[s.label], None, None, None, None))
         else:
-            cached.append((cls_to_idx[s.label], out["corner_scores"], out["full_scores"], out["color_bonus"]))
+            cached.append(
+                (cls_to_idx[s.label], out["corner_scores"], out["full_scores"], out["hog_scores"], out["color_bonus"])
+            )
     print(f"[valid] Done in {time.perf_counter() - t0:.1f}s (missed detections: {missed}/{len(samples)})")
 
     best_acc = -1.0
-    best_weights = (1.0, 1.0, 0.4)
+    best_weights = (0.7, 1.0, 0.5, 0.2)
 
-    for w_c in (0.4, 0.7, 1.0, 1.3, 1.6):
-        for w_f in (0.4, 0.7, 1.0, 1.3, 1.6):
-            for w_col in (0.0, 0.2, 0.4, 0.6, 0.8):
-                correct = 0
-                for gt_idx, cs, fs, col in cached:
-                    if cs is None:
-                        continue
-                    fused = w_c * cs + w_f * fs + w_col * col
-                    if int(np.argmax(fused)) == gt_idx:
-                        correct += 1
-                acc = correct / len(cached)
-                if acc > best_acc:
-                    best_acc = acc
-                    best_weights = (w_c, w_f, w_col)
+    for w_c in (0.3, 0.6, 0.9, 1.2):
+        for w_f in (0.3, 0.7, 1.1, 1.5):
+            for w_h in (0.2, 0.4, 0.7, 1.0, 1.4):
+                for w_col in (0.1, 0.2, 0.4, 0.6):
+                    correct = 0
+                    for gt_idx, cs, fs, hs, col in cached:
+                        if cs is None:
+                            continue
+                        fused = w_c * cs + w_f * fs + w_h * hs + w_col * col
+                        if int(np.argmax(fused)) == gt_idx:
+                            correct += 1
+                    acc = correct / len(cached)
+                    if acc > best_acc:
+                        best_acc = acc
+                        best_weights = (w_c, w_f, w_h, w_col)
 
-    model["w_corner"], model["w_full"], model["w_color"] = best_weights
+    model["w_corner"], model["w_full"], model["w_hog"], model["w_color"] = best_weights
     print(
         f"[valid] Best fusion weights: w_corner={best_weights[0]}, w_full={best_weights[1]}, "
-        f"w_color={best_weights[2]} -> valid accuracy = {100 * best_acc:.2f}% "
+        f"w_hog={best_weights[2]}, w_color={best_weights[3]} -> valid accuracy = {100 * best_acc:.2f}% "
         f"({int(round(best_acc * len(samples)))}/{len(samples)})"
     )
     return model

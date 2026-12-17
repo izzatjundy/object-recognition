@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import cv2
 import numpy as np
+from skimage.feature import hog
 
 WARP_W = 200
 WARP_H = 300
@@ -264,8 +265,36 @@ def extract_corner_template(norm_gray: np.ndarray) -> np.ndarray:
 
 
 def extract_full_template(norm_gray: np.ndarray) -> np.ndarray:
-    """Downscale the normalized warped card to (64x96) for full-card NCC matching."""
+    """Downscale the normalized warped card to (64x96) for full-card NCC & HOG."""
     return cv2.resize(norm_gray, (FULL_W, FULL_H), interpolation=cv2.INTER_AREA)
+
+
+def hog_feature(full_img: np.ndarray) -> np.ndarray:
+    """Extract HOG descriptor (Slide 26) from a (96x64) illumination-normalized card."""
+    return hog(
+        full_img,
+        orientations=9,
+        pixels_per_cell=(8, 8),
+        cells_per_block=(2, 2),
+        block_norm="L2-Hys",
+        feature_vector=True,
+    ).astype(np.float32)
+
+
+def hog_visual(full_img: np.ndarray) -> np.ndarray:
+    """Render HOG gradient orientation map as a uint8 BGR image for GUI inspection."""
+    _, vis = hog(
+        full_img,
+        orientations=9,
+        pixels_per_cell=(8, 8),
+        cells_per_block=(2, 2),
+        block_norm="L2-Hys",
+        visualize=True,
+    )
+    vis = vis / (vis.max() + 1e-8)
+    vis_u8 = (np.clip(vis, 0.0, 1.0) * 255).astype(np.uint8)
+    vis_big = cv2.resize(vis_u8, (WARP_W, WARP_H), interpolation=cv2.INTER_NEAREST)
+    return cv2.cvtColor(vis_big, cv2.COLOR_GRAY2BGR)
 
 
 def ink_redness(warped_bgr: np.ndarray) -> float:

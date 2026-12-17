@@ -94,6 +94,7 @@ class CardsClassical(Recognizer):
                 "quad": None,
                 "corner_scores": None,
                 "full_scores": None,
+                "hog_scores": None,
                 "color_bonus": None,
                 "steps": steps,
             }
@@ -106,11 +107,21 @@ class CardsClassical(Recognizer):
         corner_scores = self._corner_ncc_all(tl_search, br_search)
         full_scores = self._full_ncc_all(full_img)
 
+        hog_vec = F.hog_feature(full_img)
+        raw_hog = m["hog_coef"] @ hog_vec + m["hog_intercept"]
+        # Scale HOG SVM decision scores to comparable range with NCC [-1, 1]
+        hog_scores = (raw_hog - raw_hog.mean()) / (raw_hog.std() + 1e-6) * 0.25
+
         red_val = F.ink_redness(warped)
         is_red_card = red_val >= m["red_thresh"]
         color_bonus = np.where(m["is_red"] == is_red_card, 1.0, -1.0).astype(np.float32)
 
-        fused = m["w_corner"] * corner_scores + m["w_full"] * full_scores + m["w_color"] * color_bonus
+        fused = (
+            m["w_corner"] * corner_scores
+            + m["w_full"] * full_scores
+            + m["w_hog"] * hog_scores
+            + m["w_color"] * color_bonus
+        )
         best_idx = int(np.argmax(fused))
         label = m["classes"][best_idx]
 
@@ -122,7 +133,7 @@ class CardsClassical(Recognizer):
 
         steps = {}
         if with_steps:
-            steps = self._steps(img_bgr, mask_vis, quad, warped, tl_search, br_search, best_idx, label, conf)
+            steps = self._steps(img_bgr, mask_vis, quad, warped, full_img, tl_search, br_search, best_idx, label, conf)
 
         return {
             "label": label,
@@ -130,6 +141,7 @@ class CardsClassical(Recognizer):
             "quad": quad,
             "corner_scores": corner_scores,
             "full_scores": full_scores,
+            "hog_scores": hog_scores,
             "color_bonus": color_bonus,
             "steps": steps,
         }
@@ -144,6 +156,7 @@ class CardsClassical(Recognizer):
         mask_vis: np.ndarray,
         quad: np.ndarray,
         warped: np.ndarray,
+        full_img: np.ndarray,
         tl_search: np.ndarray,
         br_search: np.ndarray,
         best_idx: int,
@@ -161,6 +174,7 @@ class CardsClassical(Recognizer):
         steps["3. detected card quad"] = quad_vis
 
         steps["4. perspective warp (200x300)"] = warped.copy()
+        steps["5. HOG features"] = F.hog_visual(full_img)
 
         # Show extracted corners (TL + BR-180) alongside best matched corner template
         tl_u8 = (np.clip(tl_search, 0, 1) * 255).astype(np.uint8)
@@ -169,7 +183,7 @@ class CardsClassical(Recognizer):
         tpl_pad = cv2.resize(tpl_u8, (tl_u8.shape[1], tl_u8.shape[0]), interpolation=cv2.INTER_NEAREST)
         sep = np.full((tl_u8.shape[0], 6), 128, dtype=np.uint8)
         corner_panel = np.hstack([tl_u8, sep, br_u8, sep, tpl_pad])
-        steps["5. corners (TL | BR-180 | matched template)"] = cv2.cvtColor(corner_panel, cv2.COLOR_GRAY2BGR)
+        steps["6. corners (TL | BR-180 | template)"] = cv2.cvtColor(corner_panel, cv2.COLOR_GRAY2BGR)
 
         res = img_bgr.copy()
         cv2.polylines(res, [pts], True, (0, 220, 0), 3)
@@ -177,5 +191,5 @@ class CardsClassical(Recognizer):
         text = f"{label} ({conf:.2f})"
         cv2.putText(res, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 4)
         cv2.putText(res, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 0), 2)
-        steps["6. result"] = res
+        steps["7. result"] = res
         return steps
