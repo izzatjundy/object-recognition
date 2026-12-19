@@ -59,6 +59,19 @@ uv run objrec-yolo-thresholds --problem cards
 uv run objrec-yolo-thresholds --problem rps
 ```
 
+#### Cards model robust to webcam images (optional)
+
+The card dataset is synthetic and sharp, so the baseline model confuses suits on real webcam frames. A second model is trained with extra **train-only** augmentation (blur, low resolution, noise, JPEG, colour, glare; see `src/objrec/yolo/augment.py`). It is written next to the baseline and never overwrites it:
+
+```bash
+uv run python -m objrec.yolo.augment --problem cards     # preview of the augmentation
+uv run objrec-train-yolo --problem cards --augment webcam --select last --epochs 60 --patience 60
+uv run objrec-yolo-promote --problem cards --variant webcam   # make it the active model (baseline kept in models/baseline/)
+uv run objrec-yolo-thresholds --problem cards                 # thresholds on valid, again
+```
+
+Kaggle notebook: [`notebooks/train_yolo_cards_webcam_kaggle.ipynb`](notebooks/train_yolo_cards_webcam_kaggle.ipynb).
+
 ### Retraining the classical rock-paper-scissors models (optional)
 
 ```bash
@@ -80,10 +93,11 @@ uv run objrec-eval --split test                # run full Part E evaluation on t
 uv run objrec-realtime                         # real-time YOLO from the webcam (bonus)
 uv run objrec-yolo-map --problem rps --final   # YOLO mAP50 / mAP50-95 on the test split
 uv run objrec-yolo-map --problem cards --final
+uv run objrec-selftest                         # YOLO accuracy on the saved webcam snapshots (self-collected, reported separately)
 uv run pytest                                  # run unit tests
 ```
 
-Real-time keys: `r`/`c` switch problem, `n` cycles the test-condition label, `s` saves a snapshot, `v` records a clip, `q` quits. Snapshots go to `outputs/realtime/<problem>/<condition>/` with a `log.jsonl` of detections.
+Real-time keys: `r`/`c` switch problem, `n` cycles the test-condition label, `e` types the true label (shown as OK / WRONG), `s` saves a snapshot, `v` records a clip, `q` quits. Snapshots go to `outputs/realtime/<problem>/<condition>/` with a `log.jsonl` of detections.
 
 ## Project structure
 
@@ -100,7 +114,10 @@ src/objrec/
   yolo/thresholds.py Part D: conf/IoU selection on valid
   yolo/recognizer.py Part D: YOLO inference wrapper
   yolo/evaluate_map.py Part D: mAP50 / mAP50-95 on test (final run only)
+  yolo/augment.py    Part D: train-only webcam augmentation
+  yolo/promote.py    Part D: switch to a retrained variant (keeps the baseline)
   yolo/realtime.py   Bonus F: real-time webcam detection
+  yolo/selftest.py   Bonus F: accuracy on saved webcam snapshots
 models/              trained weights, classifiers, templates, thresholds
 data/                dataset (git-ignored)
 tests/

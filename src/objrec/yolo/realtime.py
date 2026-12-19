@@ -11,6 +11,8 @@ Usage::
 Keys:
     r / c   switch to rock-paper-scissors / playing cards
     n       next test condition (label used for snapshots, see CONDITIONS)
+    e       type the true label of what the camera sees (terminal prompt), e.g. 7H or rock;
+            it is stored with every snapshot and the HUD shows OK / WRONG. Empty = clear.
     s       save a snapshot (raw frame, annotated frame, detections -> log.jsonl)
     v       start / stop recording a video clip
     q, Esc  quit
@@ -107,6 +109,7 @@ def run(problem: str, camera: int, width: int, height: int, out_dir: Path) -> No
     det = Detector()
     cap = open_camera(camera, width, height)
     cond_i = 0
+    expected: str | None = None
     writer, clip_path = None, None
     frame_times: deque[float] = deque(maxlen=30)
     print(__doc__.split("Keys:")[1].split("Snapshots")[0])
@@ -129,6 +132,9 @@ def run(problem: str, camera: int, width: int, height: int, out_dir: Path) -> No
             f"top: {top}   boxes: {len(dets)}",
             f"inference {infer_ms:.0f} ms   {fps:.1f} FPS",
         ]
+        if expected:
+            ok = bool(dets) and dets[0]["label"].lower() == expected.lower()
+            hud.append(f"expected: {expected}  ->  {'OK' if ok else 'WRONG'}   [e]")
         shown = annotated.copy()
         draw_hud(shown, hud, writer is not None)
         if writer is not None:
@@ -143,7 +149,13 @@ def run(problem: str, camera: int, width: int, height: int, out_dir: Path) -> No
             if new != problem and writer is not None:
                 writer.release(); writer = None
                 print(f"Saved clip -> {clip_path}")
+            if new != problem:
+                expected = None  # the true label belongs to the other problem
             problem = new
+        elif key == ord("e"):
+            ans = input(f"\nTrue label for {problem} (empty = clear): ").strip()
+            expected = ans or None
+            print(f"expected = {expected}")
         elif key == ord("n"):
             cond_i = (cond_i + 1) % len(CONDITIONS)
         elif key == ord("s"):
@@ -154,7 +166,7 @@ def run(problem: str, camera: int, width: int, height: int, out_dir: Path) -> No
             cv2.imwrite(str(d / f"{stamp}_det.jpg"), annotated)
             rec = {"time": stamp, "problem": problem, "condition": CONDITIONS[cond_i],
                    "inference_ms": round(infer_ms, 1), "fps": round(fps, 1), "detections": dets,
-                   "expected": None, "note": ""}  # fill expected/note afterwards for failure analysis
+                   "expected": expected, "note": ""}  # press e to set expected; edit note afterwards
             with open(out_dir / "log.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec) + "\n")
             print(f"Snapshot -> {d / stamp}_*.jpg   top: {top}")
