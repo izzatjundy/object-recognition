@@ -38,6 +38,7 @@ Trained artifacts live in `models/`:
 | `yolo_rps.pt`, `yolo_rps.json` | YOLO11s fine-tuned on rock-paper-scissors + conf/IoU thresholds chosen on valid |
 | `yolo_cards.pt`, `yolo_cards.json` | YOLO11s fine-tuned on playing cards + conf/IoU thresholds chosen on valid |
 | `rps_classical.joblib` | Classical rock-paper-scissors models: skin model, HOG window SVMs, HOG gesture SVMs |
+| `cards_classical.joblib` | Classical playing-card templates (52 full + 52 corner NCC templates, suit redness threshold, fusion weights) |
 | `yolo_*_train/` | Training logs, curves and threshold sweeps (for the report) |
 
 _TODO: download links if the weights are too large for the repo._
@@ -65,18 +66,24 @@ uv run objrec-train-rps          # ~10 min on CPU; resumes from outputs/rps_cach
 uv run objrec-train-rps --fresh  # retrain every stage from scratch
 ```
 
+### Retraining the classical playing-cards templates (optional)
+
+```bash
+uv run objrec-train-cards        # builds 52 templates on train, tunes fusion weights on valid
+```
+
 ## Usage
 
 ```bash
-uv run objrec-realtime                        # real-time YOLO from the webcam (bonus)
-uv run objrec-yolo-map --problem rps --final  # YOLO mAP50 / mAP50-95 on the test split
+uv run objrec-gui                              # launch the PySide6 desktop GUI (all 4 methods)
+uv run objrec-eval --split test                # run full Part E evaluation on test sets (69 RPS + 520 Cards)
+uv run objrec-realtime                         # real-time YOLO from the webcam (bonus)
+uv run objrec-yolo-map --problem rps --final   # YOLO mAP50 / mAP50-95 on the test split
 uv run objrec-yolo-map --problem cards --final
-uv run pytest                                 # unit tests
+uv run pytest                                  # run unit tests
 ```
 
 Real-time keys: `r`/`c` switch problem, `n` cycles the test-condition label, `s` saves a snapshot, `v` records a clip, `q` quits. Snapshots go to `outputs/realtime/<problem>/<condition>/` with a `log.jsonl` of detections.
-
-_TODO: GUI and evaluation commands._
 
 ## Project structure
 
