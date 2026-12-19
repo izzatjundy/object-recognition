@@ -1,8 +1,9 @@
 """Desktop GUI for Tugas 4 IF4073 Object Recognition (PySide6).
 
-Integrates all 4 combinations:
+Integrates all 4 combinations + Bonus F live webcam:
   - Rock-Paper-Scissors (Classical & YOLO)
   - Playing Cards 52-class (Classical & YOLO)
+  - Live Camera (YOLO real-time detection, snapshots & recording)
 
 Launch with:
     uv run objrec-gui
@@ -10,8 +11,13 @@ Launch with:
 
 from __future__ import annotations
 
+import json
 import random
 import sys
+import threading
+import time
+from collections import deque
+from datetime import datetime
 from pathlib import Path
 
 import cv2
@@ -21,25 +27,29 @@ from PySide6.QtGui import QDragEnterEvent, QDropEvent, QFont, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
+    QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSpinBox,
     QSplitter,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from objrec.config import DATA_DIR, IMAGE_EXTS, Method, Problem
+from objrec.config import DATA_DIR, IMAGE_EXTS, OUTPUTS_DIR, Method, Problem
 from objrec.data import imread, load_split, problem_dir
 from objrec.interface import Prediction, Recognizer, get_recognizer
+from objrec.yolo.realtime import CONDITIONS, Detector, detections, open_camera
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -280,6 +290,33 @@ QScrollArea {
     border: none;
     background-color: transparent;
 }
+QComboBox, QLineEdit, QSpinBox {
+    background-color: #14171D;
+    color: #E4E6EB;
+    border: 1px solid #2A2F3A;
+    border-radius: 7px;
+    padding: 6px 10px;
+}
+QComboBox:focus, QLineEdit:focus, QSpinBox:focus {
+    border-color: #3B82F6;
+}
+QComboBox QAbstractItemView {
+    background-color: #181B22;
+    color: #E4E6EB;
+    border: 1px solid #2E3440;
+    selection-background-color: #2563EB;
+}
+QPushButton#DangerBtn {
+    background-color: #DC2626;
+    color: #FFFFFF;
+    border: none;
+    border-radius: 7px;
+    padding: 7px 12px;
+    font-weight: 600;
+}
+QPushButton#DangerBtn:hover {
+    background-color: #EF4444;
+}
 """
 
 
@@ -419,6 +456,214 @@ class InferenceWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class RealtimeWorker(QThread):
+    """Background webcam capture + YOLO inference loop using objrec.yolo.realtime."""
+
+    frame_ready = Signal(object, dict)
+    detector_loaded = Signal(object)
+    status_changed = Signal(str)
+    recording_changed = Signal(bool)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        detector: Detector | None,
+        mode: str,
+        camera: int,
+        condition: str,
+        expected: str | None,
+        out_dir: Path | None = None,
+        width: int = 1280,
+        height: int = 720,
+    ) -> None:
+        super().__init__()
+        self._detector = detector
+        self._mode: str = mode  # "auto", "rps", or "cards"
+        self._camera = camera
+        self._condition = condition
+        self._expected = expected
+        self._out_dir = out_dir or (OUTPUTS_DIR / "realtime")
+        self._width = width
+        self._height = height
+
+        self._lock = threading.Lock()
+        self._running = True
+        self._snapshot_requested = False
+        self._toggle_rec_requested = False
+
+    def set_mode(self, mode: str) -> None:
+        with self._lock:
+            self._mode = mode
+
+    def set_condition(self, condition: str) -> None:
+        with self._lock:
+            self._condition = condition
+
+    def set_expected(self, expected: str | None) -> None:
+        with self._lock:
+            self._expected = expected or None
+
+    def request_snapshot(self) -> None:
+        with self._lock:
+            self._snapshot_requested = True
+
+    def request_toggle_recording(self) -> None:
+        with self._lock:
+            self._toggle_rec_requested = True
+
+    def stop(self) -> None:
+        with self._lock:
+            self._running = False
+
+    def run(self) -> None:
+        cap: cv2.VideoCapture | None = None
+        writer: cv2.VideoWriter | None = None
+        clip_path: Path | None = None
+        active_mode: str | None = None
+        last_auto_problem: Problem = "cards"
+        frame_times: deque[float] = deque(maxlen=30)
+
+        try:
+            if self._detector is None:
+                self.status_changed.emit("Loading YOLO models...")
+                self._detector = Detector()
+                self.detector_loaded.emit(self._detector)
+
+            with self._lock:
+                if not self._running:
+                    return
+
+            self.status_changed.emit(f"Opening camera {self._camera}...")
+            cap = open_camera(self._camera, self._width, self._height)
+            self.status_changed.emit("Live")
+
+            while True:
+                with self._lock:
+                    if not self._running:
+                        break
+                    mode = self._mode
+                    condition = self._condition
+                    expected = self._expected
+                    take_snap = self._snapshot_requested
+                    self._snapshot_requested = False
+                    toggle_rec = self._toggle_rec_requested
+                    self._toggle_rec_requested = False
+
+                if active_mode is not None and mode != active_mode and writer is not None:
+                    writer.release()
+                    writer = None
+                    self.recording_changed.emit(False)
+                    self.status_changed.emit(f"Saved clip -> {clip_path.name if clip_path else ''}")
+                active_mode = mode
+
+                ok, frame = cap.read()
+                if not ok:
+                    self.failed.emit("Camera frame grab failed.")
+                    break
+
+                t_frame = time.perf_counter()
+                if mode == "auto":
+                    res_r, ms_r = self._detector("rps", frame)
+                    res_c, ms_c = self._detector("cards", frame)
+                    dets_r = detections(res_r)
+                    dets_c = detections(res_c)
+                    infer_ms = ms_r + ms_c
+                    conf_r = dets_r[0]["conf"] if dets_r else -1.0
+                    conf_c = dets_c[0]["conf"] if dets_c else -1.0
+                    if conf_r >= conf_c and conf_r >= 0.0:
+                        problem: Problem = "rps"
+                        res, dets = res_r, dets_r
+                        last_auto_problem = "rps"
+                        annotated = res.plot()
+                    elif conf_c >= 0.0:
+                        problem = "cards"
+                        res, dets = res_c, dets_c
+                        last_auto_problem = "cards"
+                        annotated = res.plot()
+                    else:
+                        problem = last_auto_problem
+                        dets = []
+                        annotated = frame.copy()
+                else:
+                    problem = mode  # type: ignore[assignment]
+                    res, infer_ms = self._detector(problem, frame)
+                    annotated = res.plot()
+                    dets = detections(res)
+                frame_times.append(t_frame)
+                fps = (
+                    (len(frame_times) - 1) / (frame_times[-1] - frame_times[0])
+                    if len(frame_times) > 1 and frame_times[-1] > frame_times[0]
+                    else 0.0
+                )
+
+                if toggle_rec:
+                    if writer is None:
+                        d = self._out_dir / problem / condition
+                        d.mkdir(parents=True, exist_ok=True)
+                        clip_path = d / f"{datetime.now():%Y%m%d_%H%M%S}.mp4"
+                        h, w = annotated.shape[:2]
+                        writer = cv2.VideoWriter(
+                            str(clip_path),
+                            cv2.VideoWriter_fourcc(*"mp4v"),
+                            max(5.0, round(fps) or 10),
+                            (w, h),
+                        )
+                        self.recording_changed.emit(True)
+                        self.status_changed.emit(f"Recording -> {clip_path.name}")
+                    else:
+                        writer.release()
+                        writer = None
+                        self.recording_changed.emit(False)
+                        self.status_changed.emit(f"Saved clip -> {clip_path.name if clip_path else ''}")
+
+                if writer is not None:
+                    writer.write(annotated)
+
+                if take_snap:
+                    d = self._out_dir / problem / condition
+                    d.mkdir(parents=True, exist_ok=True)
+                    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+                    cv2.imwrite(str(d / f"{stamp}_raw.jpg"), frame)
+                    cv2.imwrite(str(d / f"{stamp}_det.jpg"), annotated)
+                    rec = {
+                        "time": stamp,
+                        "problem": problem,
+                        "condition": condition,
+                        "inference_ms": round(infer_ms, 1),
+                        "fps": round(fps, 1),
+                        "detections": dets,
+                        "expected": expected,
+                        "note": "",
+                    }
+                    self._out_dir.mkdir(parents=True, exist_ok=True)
+                    with open(self._out_dir / "log.jsonl", "a", encoding="utf-8") as f:
+                        f.write(json.dumps(rec) + "\n")
+                    self.status_changed.emit(f"Snapshot -> {problem}/{condition}/{stamp}")
+
+                self.frame_ready.emit(
+                    annotated,
+                    {
+                        "problem": problem,
+                        "dets": dets,
+                        "infer_ms": infer_ms,
+                        "fps": fps,
+                        "condition": condition,
+                        "expected": expected,
+                        "recording": writer is not None,
+                    },
+                )
+        except SystemExit as exc:
+            self.failed.emit(str(exc))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+        finally:
+            if writer is not None:
+                writer.release()
+                self.recording_changed.emit(False)
+            if cap is not None:
+                cap.release()
+
+
 # ---------------------------------------------------------------------------
 # Main Window
 # ---------------------------------------------------------------------------
@@ -436,7 +681,11 @@ class MainWindow(QMainWindow):
         self._img_path: Path | None = None
         self._cache: dict[tuple[Problem, Method], Recognizer] = {}
         self._worker: InferenceWorker | None = None
+        self._rt_detector: Detector | None = None
+        self._rt_worker: RealtimeWorker | None = None
+        self._rt_mode: str = "auto"
         self._current_steps: dict[str, np.ndarray] = {}
+        self._last_compare: tuple[str, dict[Method, Prediction]] | None = None
 
         self._build_ui()
         self.setStyleSheet(DARK_QSS)
@@ -500,6 +749,7 @@ class MainWindow(QMainWindow):
 
         # 1. Input Image Card
         c_in, l_in = self._card_frame("Input Image")
+        self.input_card = c_in
         self.drop_zone = DropZone()
         self.drop_zone.file_dropped.connect(self.load_image)
         self.drop_zone.clicked.connect(self._browse_file)
@@ -526,6 +776,7 @@ class MainWindow(QMainWindow):
 
         # 2. Problem & Method Card
         c_cfg, l_cfg = self._card_frame("Configuration")
+        self.config_card = c_cfg
 
         self.prob_group = QButtonGroup(self)
         p_row = QHBoxLayout()
@@ -685,14 +936,139 @@ class MainWindow(QMainWindow):
             self.cmp_widgets[m_key] = {"canvas": canvas, "lbl": lbl, "sub": sub, "bar": bar, "pill": pill}
 
         self.tabs.addTab(tab2, "Classical vs YOLO")
+
+        # --- Tab 3: Live Camera (YOLO) ---
+        tab3 = QWidget()
+        t3_lay = QVBoxLayout(tab3)
+        t3_lay.setContentsMargins(14, 14, 14, 14)
+        t3_lay.setSpacing(12)
+
+        ctrl_card = QFrame()
+        ctrl_card.setObjectName("Card")
+        ctrl_vlay = QVBoxLayout(ctrl_card)
+        ctrl_vlay.setContentsMargins(12, 10, 12, 10)
+        ctrl_vlay.setSpacing(8)
+
+        # Row 1: Camera start/stop + Auto / RPS / Cards mode + Snapshot & Record
+        row1 = QHBoxLayout()
+        row1.setSpacing(8)
+
+        self.rt_toggle_btn = QPushButton("Start Camera")
+        self.rt_toggle_btn.setObjectName("PrimaryBtn")
+        self.rt_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.rt_toggle_btn.clicked.connect(self._toggle_realtime)
+        row1.addWidget(self.rt_toggle_btn)
+
+        self.rt_mode_group = QButtonGroup(self)
+        self.rt_mode_btns: dict[str, QPushButton] = {}
+        for m_key, m_label in (("auto", "Auto (Both)"), ("rps", "RPS (3)"), ("cards", "Cards (52)")):
+            b = QPushButton(m_label)
+            b.setObjectName("PillBtn")
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setMinimumWidth(84)
+            b.clicked.connect(lambda _chk, k=m_key: self._set_rt_mode(k))
+            self.rt_mode_group.addButton(b)
+            self.rt_mode_btns[m_key] = b
+            row1.addWidget(b)
+        self.rt_mode_btns["auto"].setChecked(True)
+
+        row1.addStretch()
+
+        cam_lbl = QLabel("Cam")
+        cam_lbl.setObjectName("Muted")
+        self.rt_cam_spin = QSpinBox()
+        self.rt_cam_spin.setRange(0, 9)
+        self.rt_cam_spin.setValue(0)
+        self.rt_cam_spin.setFixedWidth(54)
+        row1.addWidget(cam_lbl)
+        row1.addWidget(self.rt_cam_spin)
+
+        self.rt_snap_btn = QPushButton("Snapshot")
+        self.rt_snap_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.rt_snap_btn.setEnabled(False)
+        self.rt_snap_btn.clicked.connect(self._on_rt_snapshot)
+        row1.addWidget(self.rt_snap_btn)
+
+        self.rt_rec_btn = QPushButton("Record")
+        self.rt_rec_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.rt_rec_btn.setEnabled(False)
+        self.rt_rec_btn.clicked.connect(self._on_rt_record_toggle)
+        row1.addWidget(self.rt_rec_btn)
+        ctrl_vlay.addLayout(row1)
+
+        # Row 2: Optional condition tag & expected label for self-test logging
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
+        cond_lbl = QLabel("Condition")
+        cond_lbl.setObjectName("Muted")
+        self.rt_cond_combo = QComboBox()
+        self.rt_cond_combo.addItems(CONDITIONS)
+        self.rt_cond_combo.currentTextChanged.connect(self._on_rt_condition_changed)
+        row2.addWidget(cond_lbl)
+        row2.addWidget(self.rt_cond_combo)
+
+        self.rt_expected_edit = QLineEdit()
+        self.rt_expected_edit.setPlaceholderText("Optional expected label for OK/WRONG check (e.g. 7H, rock)")
+        self.rt_expected_edit.setClearButtonEnabled(True)
+        self.rt_expected_edit.textChanged.connect(self._on_rt_expected_changed)
+        row2.addWidget(self.rt_expected_edit, stretch=1)
+        ctrl_vlay.addLayout(row2)
+
+        t3_lay.addWidget(ctrl_card)
+
+        vid_card, vid_lay = self._card_frame("Live Webcam Feed (YOLO)")
+        self.rt_canvas = ImageCanvas("Click 'Start Camera' — Auto mode detects both RPS and Playing Cards")
+        vid_lay.addWidget(self.rt_canvas, stretch=1)
+
+        info_row = QHBoxLayout()
+        info_row.setSpacing(8)
+        self.rt_fps_pill = QLabel("FPS: -")
+        self.rt_fps_pill.setObjectName("MetricPill")
+        self.rt_infer_pill = QLabel("Inference: -")
+        self.rt_infer_pill.setObjectName("MetricPill")
+        self.rt_boxes_pill = QLabel("Boxes: 0")
+        self.rt_boxes_pill.setObjectName("MetricPill")
+        self.rt_expected_pill = QLabel("Expected: -")
+        self.rt_expected_pill.setObjectName("MetricPill")
+        self.rt_msg_lbl = QLabel("Ready · Auto mode detects RPS & Cards automatically")
+        self.rt_msg_lbl.setObjectName("Muted")
+        info_row.addWidget(self.rt_fps_pill)
+        info_row.addWidget(self.rt_infer_pill)
+        info_row.addWidget(self.rt_boxes_pill)
+        info_row.addWidget(self.rt_expected_pill)
+        info_row.addStretch()
+        info_row.addWidget(self.rt_msg_lbl)
+        vid_lay.addLayout(info_row)
+
+        t3_lay.addWidget(vid_card, stretch=1)
+
+        self.tabs.addTab(tab3, "Live Camera (YOLO)")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
         return self.tabs
+
+    def _on_tab_changed(self, index: int) -> None:
+        is_live = index == 2
+        self.input_card.setVisible(not is_live)
+        self.config_card.setVisible(not is_live)
 
     # ------------------------------------------------------------------ Actions
     def _set_problem(self, problem: Problem) -> None:
         self._problem = problem
 
+    def _set_rt_mode(self, mode: str) -> None:
+        self._rt_mode = mode
+        if self._rt_worker is not None and self._rt_worker.isRunning():
+            self._rt_worker.set_mode(mode)
+            if mode != "auto":
+                self.rt_expected_edit.clear()
+
     def _set_method(self, method: Method) -> None:
         self._method = method
+        if self._last_compare is not None:
+            cmp_problem, cmp_outputs = self._last_compare
+            if cmp_problem == self._problem and method in cmp_outputs:
+                self._update_result_card(cmp_problem, method, cmp_outputs[method])
 
     def _browse_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -723,9 +1099,42 @@ class MainWindow(QMainWindow):
         h, w = img.shape[:2]
         self.file_info_lbl.setText(f"{self._img_path.name} ({w} x {h} px)")
         self.input_canvas.set_cv_image(img)
+        self._reset_results()
         self.run_btn.setEnabled(True)
         self.compare_btn.setEnabled(True)
         self.status_pill.setText("Image loaded")
+
+    def _reset_results(self) -> None:
+        self._last_compare = None
+        self.res_main_lbl.setText("-")
+        self.res_main_lbl.setObjectName("ResultLabel")
+        self.res_main_lbl.style().unpolish(self.res_main_lbl)
+        self.res_main_lbl.style().polish(self.res_main_lbl)
+        self.res_sub_lbl.setText("Click Run Recognition or Compare")
+        self.conf_val_lbl.setText("0.0%")
+        self.conf_bar.setValue(0)
+        self.time_pill.setText("Time: -")
+        self.method_pill.setText("Method: -")
+
+        self._current_steps = {}
+        while self.steps_row.count():
+            item = self.steps_row.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        self.steps_row.addStretch()
+        self.output_canvas.set_cv_image(None)
+        if self.step_title_lbl is not None:
+            self.step_title_lbl.setText("Output")
+
+        for w in self.cmp_widgets.values():
+            w["canvas"].set_cv_image(None)
+            w["lbl"].setText("-")
+            w["lbl"].setObjectName("ResultLabel")
+            w["lbl"].style().unpolish(w["lbl"])
+            w["lbl"].style().polish(w["lbl"])
+            w["sub"].setText("Waiting for comparison")
+            w["bar"].setValue(0)
+            w["pill"].setText("Time: -   |   Conf: -")
 
     def _set_busy(self, busy: bool, msg: str) -> None:
         self.run_btn.setEnabled(not busy and self._img_bgr is not None)
@@ -755,9 +1164,7 @@ class MainWindow(QMainWindow):
         self._set_busy(False, "Error")
         QMessageBox.critical(self, "Inference Error", err)
 
-    def _on_single_done(self, problem: str, method: str, out: Prediction) -> None:
-        self._set_busy(False, "Done")
-        self.tabs.setCurrentIndex(0)
+    def _update_result_card(self, problem: str, method: str, out: Prediction) -> None:
         primary, sub = format_label(problem, out["label"])  # type: ignore[arg-type]
         self.res_main_lbl.setText(primary)
         self.res_main_lbl.setObjectName("ResultLabel" if out["label"] is not None else "ResultLabelMiss")
@@ -772,6 +1179,11 @@ class MainWindow(QMainWindow):
         self.method_pill.setText(f"{problem.upper()} · {method.capitalize()}")
 
         self._populate_steps(out["steps"])
+
+    def _on_single_done(self, problem: str, method: str, out: Prediction) -> None:
+        self._set_busy(False, "Done")
+        self.tabs.setCurrentIndex(0)
+        self._update_result_card(problem, method, out)
 
     def _populate_steps(self, steps: dict[str, np.ndarray]) -> None:
         while self.steps_row.count():
@@ -837,7 +1249,9 @@ class MainWindow(QMainWindow):
 
     def _on_compare_done(self, problem: str, c_out: Prediction, y_out: Prediction) -> None:
         self._set_busy(False, "Done")
-        for m_key, out in (("classical", c_out), ("yolo", y_out)):
+        outputs: dict[Method, Prediction] = {"classical": c_out, "yolo": y_out}
+        self._last_compare = (problem, outputs)
+        for m_key, out in outputs.items():
             w = self.cmp_widgets[m_key]
             vis = list(out["steps"].values())[-1] if out["steps"] else self._img_bgr
             w["canvas"].set_cv_image(vis)
@@ -850,6 +1264,150 @@ class MainWindow(QMainWindow):
             conf_pct = max(0.0, min(100.0, out["conf"] * 100.0))
             w["bar"].setValue(int(round(conf_pct * 10)))
             w["pill"].setText(f"{out['time_ms']:.2f} ms   |   Conf: {conf_pct:.1f}%")
+
+        self._update_result_card(problem, self._method, outputs[self._method])
+
+    # ------------------------------------------------------------------ Live Camera (YOLO)
+    def _toggle_realtime(self) -> None:
+        if self._rt_worker is not None and self._rt_worker.isRunning():
+            self._stop_realtime()
+        else:
+            self._start_realtime()
+
+    def _start_realtime(self) -> None:
+        self.tabs.setCurrentIndex(2)
+        self.rt_toggle_btn.setText("Stop Camera")
+        self.rt_toggle_btn.setObjectName("DangerBtn")
+        self.rt_toggle_btn.style().unpolish(self.rt_toggle_btn)
+        self.rt_toggle_btn.style().polish(self.rt_toggle_btn)
+        self.rt_cam_spin.setEnabled(False)
+        self.rt_snap_btn.setEnabled(False)
+        self.rt_rec_btn.setEnabled(False)
+        self.status_pill.setText("Starting camera...")
+        self.rt_msg_lbl.setText("Initializing...")
+
+        worker = RealtimeWorker(
+            detector=self._rt_detector,
+            mode=self._rt_mode,
+            camera=self.rt_cam_spin.value(),
+            condition=self.rt_cond_combo.currentText(),
+            expected=self.rt_expected_edit.text().strip() or None,
+        )
+        worker.detector_loaded.connect(self._on_rt_detector_loaded)
+        worker.frame_ready.connect(self._on_rt_frame)
+        worker.status_changed.connect(self._on_rt_status)
+        worker.recording_changed.connect(self._on_rt_recording_changed)
+        worker.failed.connect(self._on_rt_error)
+        worker.finished.connect(self._on_rt_finished)
+        self._rt_worker = worker
+        worker.start()
+
+    def _stop_realtime(self) -> None:
+        if self._rt_worker is not None and self._rt_worker.isRunning():
+            self.rt_msg_lbl.setText("Stopping camera...")
+            self._rt_worker.stop()
+            self._rt_worker.wait(3000)
+
+    def _on_rt_detector_loaded(self, detector: Detector) -> None:
+        self._rt_detector = detector
+
+    def _on_rt_condition_changed(self, condition: str) -> None:
+        if self._rt_worker is not None and self._rt_worker.isRunning():
+            self._rt_worker.set_condition(condition)
+
+    def _on_rt_expected_changed(self, text: str) -> None:
+        cleaned = text.strip() or None
+        if self._rt_worker is not None and self._rt_worker.isRunning():
+            self._rt_worker.set_expected(cleaned)
+        if cleaned is None:
+            self.rt_expected_pill.setText("Expected: -")
+
+    def _on_rt_snapshot(self) -> None:
+        if self._rt_worker is not None and self._rt_worker.isRunning():
+            self._rt_worker.request_snapshot()
+
+    def _on_rt_record_toggle(self) -> None:
+        if self._rt_worker is not None and self._rt_worker.isRunning():
+            self._rt_worker.request_toggle_recording()
+
+    def _on_rt_recording_changed(self, recording: bool) -> None:
+        self.rt_rec_btn.setText("Stop Rec" if recording else "Record")
+        self.rt_rec_btn.setObjectName("DangerBtn" if recording else "")
+        self.rt_rec_btn.style().unpolish(self.rt_rec_btn)
+        self.rt_rec_btn.style().polish(self.rt_rec_btn)
+
+    def _on_rt_status(self, msg: str) -> None:
+        self.rt_msg_lbl.setText(msg)
+        self.status_pill.setText(msg if len(msg) <= 28 else "Live")
+        if msg == "Live":
+            self.rt_snap_btn.setEnabled(True)
+            self.rt_rec_btn.setEnabled(True)
+
+    def _on_rt_error(self, err: str) -> None:
+        self.rt_msg_lbl.setText(f"Error: {err}")
+        self.status_pill.setText("Camera Error")
+        QMessageBox.warning(self, "Live Camera Error", err)
+
+    def _on_rt_finished(self) -> None:
+        self.rt_toggle_btn.setText("Start Camera")
+        self.rt_toggle_btn.setObjectName("PrimaryBtn")
+        self.rt_toggle_btn.style().unpolish(self.rt_toggle_btn)
+        self.rt_toggle_btn.style().polish(self.rt_toggle_btn)
+        self.rt_cam_spin.setEnabled(True)
+        self.rt_snap_btn.setEnabled(False)
+        self.rt_rec_btn.setEnabled(False)
+        self._on_rt_recording_changed(False)
+        self.rt_canvas.set_cv_image(None)
+        self.rt_fps_pill.setText("FPS: -")
+        self.rt_infer_pill.setText("Inference: -")
+        self.rt_boxes_pill.setText("Boxes: 0")
+        self.rt_expected_pill.setText("Expected: -")
+        if self.status_pill.text() != "Camera Error":
+            self.status_pill.setText("Ready")
+            self.rt_msg_lbl.setText("Camera stopped")
+        self._rt_worker = None
+
+    def _on_rt_frame(self, annotated: np.ndarray, meta: dict) -> None:
+        if self._rt_worker is None or not self._rt_worker.isRunning():
+            return
+        self.rt_canvas.set_cv_image(annotated)
+        dets: list[dict] = meta["dets"]
+        problem: Problem = meta["problem"]
+        infer_ms: float = meta["infer_ms"]
+        fps: float = meta["fps"]
+        expected: str | None = meta["expected"]
+
+        self.rt_fps_pill.setText(f"FPS: {fps:.1f}")
+        self.rt_infer_pill.setText(f"Inference: {infer_ms:.0f} ms")
+        self.rt_boxes_pill.setText(f"Boxes: {len(dets)}")
+
+        if expected:
+            ok = bool(dets) and dets[0]["label"].lower() == expected.lower()
+            self.rt_expected_pill.setText(f"Expected: {expected} ({'OK' if ok else 'WRONG'})")
+        else:
+            self.rt_expected_pill.setText("Expected: -")
+
+        # Keep the left-sidebar Result card in sync only while viewing the Live tab
+        if self.tabs.currentIndex() != 2:
+            return
+        top_label = dets[0]["label"] if dets else None
+        top_conf = float(dets[0]["conf"]) if dets else 0.0
+        primary, sub = format_label(problem, top_label)
+        self.res_main_lbl.setText(primary)
+        self.res_main_lbl.setObjectName("ResultLabel" if top_label is not None else "ResultLabelMiss")
+        self.res_main_lbl.style().unpolish(self.res_main_lbl)
+        self.res_main_lbl.style().polish(self.res_main_lbl)
+        self.res_sub_lbl.setText(sub)
+        conf_pct = max(0.0, min(100.0, top_conf * 100.0))
+        self.conf_val_lbl.setText(f"{conf_pct:.1f}%")
+        self.conf_bar.setValue(int(round(conf_pct * 10)))
+        self.time_pill.setText(f"{infer_ms:.1f} ms")
+        suffix = " (Auto)" if self._rt_mode == "auto" else ""
+        self.method_pill.setText(f"{problem.upper()} · Live YOLO{suffix}")
+
+    def closeEvent(self, event) -> None:
+        self._stop_realtime()
+        super().closeEvent(event)
 
 
 def main() -> None:
