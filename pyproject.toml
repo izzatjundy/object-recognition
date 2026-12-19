@@ -21,6 +21,8 @@ objrec-check-data = "objrec.data:main"
 objrec-train-yolo = "objrec.yolo.train:main"
 objrec-yolo-thresholds = "objrec.yolo.thresholds:main"
 objrec-train-rps = "objrec.rps.train:main"
+objrec-yolo-map = "objrec.yolo.evaluate_map:main"
+objrec-realtime = "objrec.yolo.realtime:main"
 
 [build-system]
 requires = ["hatchling"]

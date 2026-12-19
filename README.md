@@ -68,10 +68,15 @@ uv run objrec-train-rps --fresh  # retrain every stage from scratch
 ## Usage
 
 ```bash
-uv run pytest        # run unit tests
+uv run objrec-realtime                        # real-time YOLO from the webcam (bonus)
+uv run objrec-yolo-map --problem rps --final  # YOLO mAP50 / mAP50-95 on the test split
+uv run objrec-yolo-map --problem cards --final
+uv run pytest                                 # unit tests
 ```
 
-_TODO: GUI, evaluation, real-time commands._
+Real-time keys: `r`/`c` switch problem, `n` cycles the test-condition label, `s` saves a snapshot, `v` records a clip, `q` quits. Snapshots go to `outputs/realtime/<problem>/<condition>/` with a `log.jsonl` of detections.
+
+_TODO: GUI and evaluation commands._
 
 ## Project structure
 
@@ -87,6 +92,8 @@ src/objrec/
   yolo/train.py      Part D: YOLO fine-tuning
   yolo/thresholds.py Part D: conf/IoU selection on valid
   yolo/recognizer.py Part D: YOLO inference wrapper
+  yolo/evaluate_map.py Part D: mAP50 / mAP50-95 on test (final run only)
+  yolo/realtime.py   Bonus F: real-time webcam detection
 models/              trained weights, classifiers, templates, thresholds
 data/                dataset (git-ignored)
 tests/
